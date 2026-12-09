@@ -1,0 +1,140 @@
+# Builds Sound Atlas for Windows, macOS (universal) and Linux from the private source repo
+# atij666studio/sound-atlas, and (optionally) publishes the installers as a GitHub Release here.
+# The source is fetched with a read-only deploy key (secret SOURCE_DEPLOY_KEY); it is compiled
+# here but never uploaded. Only installers and portable zips are published.
+#   gh workflow run build -R atij666studio/sound-atlas-releases -f ref=main -f release=true
+
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source branch, tag or commit to build"
+        default: "main"
+      release:
+        description: "Publish a GitHub Release with the installers"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, name: Windows }
+          - { os: macos-15, name: macOS }
+          - { os: ubuntu-22.04, name: Linux }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: atij666studio/sound-atlas
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"
+          else V="$(sed -n 's/^project(SoundAtlas VERSION \([0-9.]*\).*/\1/p' cpp/CMakeLists.txt)"; fi
+          echo "VER=$V" >> "$GITHUB_ENV"
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev \
+            libxrender-dev libgl1-mesa-dev libcurl4-openssl-dev xvfb ninja-build
+
+      - name: Configure
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then GEN="-G Ninja"; else GEN=""; fi
+          cmake -S cpp -B build $GEN -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        shell: bash
+        run: |
+          TARGETS="SoundAtlas SoundAtlasPlugin_VST3 SoundAtlasPlugin_CLAP SoundAtlasPlugin_LV2 sa_test sa_plugintest"
+          if [ "$RUNNER_OS" = "macOS" ]; then TARGETS="$TARGETS SoundAtlasPlugin_AU"; fi
+          cmake --build build --config Release --parallel 4 --target $TARGETS
+
+      - name: Tests
+        shell: bash
+        run: |
+          T=$(find build -name "sa_test" -o -name "sa_test.exe" | grep -v "[.]dir" | head -1)
+          P=$(find build -name "sa_plugintest" -o -name "sa_plugintest.exe" | grep -v "[.]dir" | head -1)
+          V=$(find build -name "SoundAtlas.vst3" -maxdepth 5 | head -1)
+          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$T" && xvfb-run -a "$P" "$V"; else "$T" && "$P" "$V"; fi
+
+      - name: Manual
+        shell: bash
+        run: python3 scripts/build_manual.py || python scripts/build_manual.py
+
+      - name: Package (portable zip)
+        shell: bash
+        run: |
+          bash scripts/package.sh build "SoundAtlas-${{ matrix.name }}"
+          mkdir -p out && mv "SoundAtlas-${{ matrix.name }}.zip" "out/SoundAtlas-$VER-beta-${{ matrix.name }}.zip"
+
+      - name: Installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q "/DSrc=..\..\SoundAtlas-Windows" "/DAppVersion=$env:VER" installer\windows\SoundAtlas.iss
+          Move-Item "dist\SoundAtlas-$env:VER-beta-Windows-Setup.exe" out\
+
+      - name: Installer (macOS)
+        if: runner.os == 'macOS'
+        run: bash installer/macos/build_pkg.sh SoundAtlas-macOS "$VER" "out/SoundAtlas-$VER-beta-macOS.pkg"
+
+      - name: Installer (Linux)
+        if: runner.os == 'Linux'
+        run: bash installer/linux/build_deb.sh SoundAtlas-Linux "$VER" "out/soundatlas_${VER}_amd64.deb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoundAtlas-${{ matrix.name }}
+          path: out/*
+
+  release:
+    if: inputs.release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Version
+        run: |
+          f=$(ls artifacts/*/SoundAtlas-*-Windows-Setup.exe | head -1)
+          v=$(basename "$f" -Windows-Setup.exe); v="${v#SoundAtlas-}"
+          echo "VER=$v" >> "$GITHUB_ENV"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VER }}
+          name: Sound Atlas ${{ env.VER }}
+          body: |
+            **Sound Atlas** (beta) by ATIJ STUDIO: your sample library, understood musically. Free, no account or sign-up.
+
+            | System | Installer | Formats |
+            |---|---|---|
+            | Windows 10/11 (64-bit) | `SoundAtlas-${{ env.VER }}-Windows-Setup.exe` | App, VST3, CLAP, LV2 |
+            | macOS (Apple Silicon + Intel) | `SoundAtlas-${{ env.VER }}-macOS.pkg` | App, VST3, AU, CLAP, LV2 |
+            | Linux (Debian / Ubuntu) | the `.deb` | App, VST3, CLAP, LV2 |
+
+            Other Linux distributions: download the Linux zip, unzip and run `./install.sh`.
+
+            The installers aren't code-signed. Windows: if SmartScreen appears, click **More info > Run anyway**.
+            macOS: if it says the installer can't be opened, go to System Settings > Privacy & Security and click **Open Anyway**.
+          files: artifacts/*/*
