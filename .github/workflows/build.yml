@@ -71,7 +71,7 @@ jobs:
         run: |
           T=$(find build -name "sa_test" -o -name "sa_test.exe" | grep -v "[.]dir" | head -1)
           P=$(find build -name "sa_plugintest" -o -name "sa_plugintest.exe" | grep -v "[.]dir" | head -1)
-          V=$(find build -name "SoundAtlas.vst3" -maxdepth 5 | grep -v Debug | head -1)
+          V=$(find build -path "*/Release/VST3/SoundAtlas.vst3" -maxdepth 5 | head -1)
           if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$T" && xvfb-run -a "$P" "$V"; else "$T" && "$P" "$V"; fi
 
       - name: Manual
